@@ -14,6 +14,8 @@ from ..tu import (
     ASTSerializer, SymbolIndex, CompletionProvider, ASTPrinter
 )
 from ..tu.lsp_server import MaestroLSPServer
+from ..tu.clang_utils import filter_clang_flags
+from maestro.builders.config import get_method
 from maestro.repo.storage import (
     find_repo_root as find_repo_root_v3,
     require_repo_model,
@@ -77,22 +79,236 @@ def get_files_by_language(path: str, lang: str) -> List[str]:
     return files
 
 
+def find_package_by_path(path: str, repo_model: dict, repo_root: str) -> Optional[dict]:
+    """Find the package that contains the given path."""
+    abs_path = os.path.abspath(path)
+    
+    # 1. Try to find an exact directory match
+    for pkg in repo_model.get("packages", []):
+        pkg_dir = pkg.get("dir")
+        if not pkg_dir and pkg.get("dir_relpath"):
+            pkg_dir = os.path.join(repo_root, pkg["dir_relpath"])
+        
+        if pkg_dir and os.path.normpath(pkg_dir) == os.path.normpath(abs_path):
+            pkg_copy = pkg.copy()
+            pkg_copy["dir_abs"] = os.path.abspath(pkg_dir)
+            return pkg_copy
+
+    # 2. Try to find the closest parent directory that is a package
+    best_match = None
+    best_match_len = -1
+    
+    for pkg in repo_model.get("packages", []):
+        pkg_dir = pkg.get("dir")
+        if not pkg_dir and pkg.get("dir_relpath"):
+            pkg_dir = os.path.join(repo_root, pkg["dir_relpath"])
+            
+        if pkg_dir:
+            pkg_dir_abs = os.path.abspath(pkg_dir)
+            if abs_path.startswith(pkg_dir_abs):
+                if len(pkg_dir_abs) > best_match_len:
+                    best_match = pkg.copy()
+                    best_match["dir_abs"] = pkg_dir_abs
+                    best_match_len = len(pkg_dir_abs)
+                    
+    return best_match
+
+
+def resolve_tu_compile_flags(lang: str, path: Optional[str] = None, extra_flags: Optional[List[str]] = None, verbose: bool = False) -> List[str]:
+    """Resolve compile flags for a given language and path using toolchain or default discovery."""
+    try:
+        repo_root = find_repo_root_v3()
+        if not repo_root:
+            if verbose:
+                print("Repo root not found, using provided flags.")
+            return extra_flags or []
+            
+        # 1. Load repo model and repoconf
+        from maestro.repo.storage import load_repo_model, load_repoconf
+        repo_model = {}
+        try:
+            repo_model = load_repo_model(repo_root)
+        except Exception:
+            pass
+            
+        repoconf = {}
+        try:
+            repoconf = load_repoconf(repo_root)
+        except Exception:
+            pass
+
+        toolchain_name = repoconf.get("toolchain")
+        
+        # 2. If no toolchain in repoconf, try to detect default method (like 'make' does)
+        from maestro.builders.config import get_global_method_manager
+        method_manager = get_global_method_manager()
+        
+        if not toolchain_name:
+            if verbose:
+                print("No toolchain selected in repoconf. Attempting automatic discovery...")
+            toolchain_name = method_manager.detect_default_method()
+            if not toolchain_name:
+                if verbose:
+                    print("No default build method detected.")
+                return extra_flags or []
+            if verbose:
+                print(f"Auto-detected default toolchain: {toolchain_name}")
+
+        # 3. Load the method configuration
+        method_config = method_manager.load_method(toolchain_name)
+        if not method_config:
+            if verbose:
+                print(f"Toolchain '{toolchain_name}' not found.")
+            return extra_flags or []
+
+        # 4. Extract assembly roots (mirroring maestro make logic)
+        from maestro.repo.assembly_config_commands import load_asm_configs
+        asm_configs = load_asm_configs(repo_root)
+        selected_asm_name = asm_configs.get("selected")
+        
+        assembly_roots = []
+        if selected_asm_name and selected_asm_name in asm_configs.get("configurations", {}):
+            config = asm_configs["configurations"][selected_asm_name]
+            roots = config.get("roots", [])
+            for root in roots:
+                abs_path_asm = os.path.normpath(os.path.join(repo_root, root))
+                if os.path.exists(abs_path_asm):
+                    if abs_path_asm not in assembly_roots:
+                        assembly_roots.append(abs_path_asm)
+                elif os.path.exists(root):
+                    abs_path_asm = os.path.normpath(root)
+                    if abs_path_asm not in assembly_roots:
+                        assembly_roots.append(abs_path_asm)
+        
+        if assembly_roots:
+            method_config.config.assembly_roots = assembly_roots
+            if verbose:
+                print(f"Using assembly roots: {assembly_roots}")
+
+        # 5. Find relevant package for the path to get extra metadata (includes/defines)
+        package_info = None
+        if path:
+            package_info = find_package_by_path(path, repo_model, repo_root)
+            if package_info and verbose:
+                print(f"Detected package '{package_info.get('name')}' for path '{path}'")
+
+        # 6. Extract and filter flags
+        toolchain_flags = []
+        if lang.lower() in ['cpp', 'c++', 'cxx', 'cc', 'c', 'h', 'hpp']:
+            # For U++ methods, we should probably use UppBuilder.get_compiler_flags if available
+            if method_config.builder == 'upp' or (package_info and package_info.get('build_system') == 'upp'):
+                from maestro.builders.upp import UppBuilder, UppPackage
+                from maestro.builders.host import get_current_host
+                builder = UppBuilder(get_current_host(), method_config)
+                
+                # Create a package object
+                pkg_name = package_info.get('name', 'dummy') if package_info else 'dummy'
+                pkg_dir = package_info.get('dir_abs') if package_info and 'dir_abs' in package_info else repo_root
+                
+                pkg_obj = UppPackage(name=pkg_name, dir=pkg_dir)
+                # If we have real package info, parse its .upp file for more flags
+                upp_file = os.path.join(pkg_dir, f"{pkg_name}.upp")
+                if os.path.exists(upp_file):
+                    parsed = builder.parse_upp_file(upp_file)
+                    pkg_obj.__dict__.update(parsed.__dict__)
+                
+                flags_dict = builder.get_compiler_flags(pkg_obj, method_config)
+                toolchain_flags = flags_dict['cxxflags'] if lang.lower() != 'c' else flags_dict['cflags']
+            else:
+                # Standard builder extraction
+                toolchain_flags = method_config.get_compile_flags(lang)
+                
+                # If it's a Makefile-based project (like Sauerbraten), extract its INCLUDES/CXXFLAGS
+                if package_info and package_info.get('build_system') == 'multi':
+                    metadata = package_info.get('metadata', {})
+                    variables = metadata.get('variables', {})
+                    if variables:
+                        # Extract INCLUDES and CXXFLAGS from Makefile variables
+                        from maestro.builders.makefile import _select_tokens
+                        pkg_dir = package_info.get('dir_abs', repo_root)
+                        
+                        # Add standard includes
+                        toolchain_flags.extend(_select_tokens(variables, 'INCLUDES', pkg_dir, verbose))
+                        
+                        # Add target-specific includes if applicable (heuristic)
+                        if "client" in (path or "").lower() or any("engine" in p for p in (path or "").split(os.sep)):
+                            toolchain_flags.extend(_select_tokens(variables, 'CLIENT_INCLUDES', pkg_dir, verbose))
+                        if "server" in (path or "").lower() or "master" in (path or "").lower():
+                            toolchain_flags.extend(_select_tokens(variables, 'SERVER_INCLUDES', pkg_dir, verbose))
+                            
+                        toolchain_flags.extend(_select_tokens(variables, 'CXXFLAGS', pkg_dir, verbose))
+                
+                # Add assembly roots manually for non-upp builders if not already there
+                for root in assembly_roots:
+                    if not any(f.endswith(root) for f in toolchain_flags if f.startswith("-I")):
+                        toolchain_flags.append(f"-I{root}")
+                
+                # Fallback for Sauerbraten structure if it's detected
+                if package_info and package_info.get('name') == 'Tesseract-Sauerbraten':
+                    pkg_dir = package_info.get('dir_abs', repo_root)
+                    for sub in ['shared', 'engine', 'game', 'enet/include', 'include']:
+                        abs_sub = os.path.join(pkg_dir, sub)
+                        if os.path.exists(abs_sub):
+                            if not any(f.endswith(abs_sub) for f in toolchain_flags if f.startswith("-I")):
+                                toolchain_flags.append(f"-I{abs_sub}")
+                    
+                    # Heuristic: Add all subdirs of pkg_dir that have .h files
+                    for root, dirs, files in os.walk(pkg_dir):
+                        if any(f.endswith('.h') for f in files):
+                            if not any(f.endswith(root) for f in toolchain_flags if f.startswith("-I")):
+                                toolchain_flags.append(f"-I{root}")
+
+            # 7. Post-process: Make all relative -I paths absolute
+            final_flags = []
+            pkg_dir = package_info.get('dir_abs', repo_root) if package_info else repo_root
+            for flag in toolchain_flags:
+                if flag.startswith("-I"):
+                    inc_path = flag[2:].strip()
+                    if not os.path.isabs(inc_path):
+                        abs_inc = os.path.normpath(os.path.join(pkg_dir, inc_path))
+                        final_flags.append(f"-I{abs_inc}")
+                    else:
+                        final_flags.append(flag)
+                else:
+                    final_flags.append(flag)
+            
+            toolchain_flags = filter_clang_flags(final_flags)
+            
+            # 8. Add builtin include paths for standard headers (stddef.h, etc.)
+            # Use -isystem to tell Clang these are system headers
+            from maestro.tu.clang_utils import get_builtin_include_paths
+            for inc in get_builtin_include_paths():
+                if not any(f.endswith(inc) for f in toolchain_flags if f.startswith(("-I", "-isystem"))):
+                    toolchain_flags.append(f"-isystem{inc}")
+            
+            # 9. Add common flags for libclang compatibility
+            if lang.lower() in ['cpp', 'c++', 'cxx', 'cc']:
+                if "-nostdinc++" not in toolchain_flags:
+                    toolchain_flags.append("-nostdinc++")
+            
+            if verbose:
+                print(f"Using toolchain '{toolchain_name}' flags: {toolchain_flags}")
+
+        return (extra_flags or []) + toolchain_flags
+    except Exception as e:
+        if verbose:
+            print(f"Error resolving toolchain flags: {e}")
+            import traceback
+            traceback.print_exc()
+        return extra_flags or []
+
+
 def handle_tu_build_command(args):
     """Handle maestro tu build [PACKAGE]"""
     print(f"Building translation unit for path: {args.path}")
 
     repo_root = find_repo_root_v3()
     require_repo_model(repo_root)
-    repoconf = ensure_repoconf_target(repo_root)
     branch_guard_error = check_branch_guard(repo_root)
     if branch_guard_error:
         print(f"Error: {branch_guard_error}")
         return 1
-    if not repoconf.get("toolchain"):
-        print("Error: Toolchain not selected for TU build.")
-        print("Run 'maestro select toolchain set <profile>' first.")
-        return 1
-
+    
     # Determine language
     lang = args.lang
     if not lang:
@@ -121,6 +337,9 @@ def handle_tu_build_command(args):
 
     print(f"Found {len(files)} {lang} files")
 
+    # Resolve compile flags using toolchain
+    compile_flags = resolve_tu_compile_flags(lang, args.path, args.compile_flags, args.verbose)
+
     # Setup TU builder
     builder = TUBuilder(parser, cache_dir=args.output)
 
@@ -136,13 +355,14 @@ def handle_tu_build_command(args):
         # Build TUs for all files
         results = builder.build(
             files=files,
-            compile_flags=args.compile_flags or []
+            compile_flags=compile_flags,
+            verbose=args.verbose
         )
 
         print(f"Successfully built translation units for {len(results)} files")
         if args.verbose:
-            for result in results:
-                print(f"  - {result.file_path}: {'success' if result.success else 'failed'}")
+            for file_path, document in results.items():
+                print(f"  - {file_path}: {'success' if document else 'failed'}")
 
         return 0
 
@@ -318,6 +538,9 @@ def handle_tu_transform_command(args):
     # 1. First parse the original files to extract information for primary header
     # 2. Then update files to include the generated primary header
 
+    # Resolve compile flags using toolchain
+    compile_flags = resolve_tu_compile_flags(lang, args.package, args.compile_flags, args.verbose)
+
     try:
         # Phase 1: Parse original files to extract information for header generation
         # Build basic TUs for analysis without symbol indexing to avoid include issues
@@ -326,7 +549,7 @@ def handle_tu_transform_command(args):
             abs_path = str(Path(file_path).resolve())
 
             # Parse the file directly without includes to the primary header that doesn't exist yet
-            document = parser.parse_file(abs_path, compile_flags=args.compile_flags or [])
+            document = parser.parse_file(abs_path, compile_flags=compile_flags, verbose=args.verbose)
             results[abs_path] = document
 
         print(f"Successfully parsed {len(results)} files for header generation")
@@ -487,12 +710,14 @@ def handle_tu_print_ast_command(args):
         print(f"Error: File not found: {file_path}")
         return 1
 
-    print(f"Parsing and printing AST for: {file_path}")
+    if args.verbose:
+        print(f"Parsing and printing AST for: {file_path}")
 
     # Detect language
     try:
         lang = detect_language_from_path(file_path)
-        print(f"Detected language: {lang}")
+        if args.verbose:
+            print(f"Detected language: {lang}")
     except ValueError as e:
         print(f"Error: {e}")
         return 1
@@ -505,26 +730,40 @@ def handle_tu_print_ast_command(args):
         return 1
 
     try:
+        # Resolve compile flags using toolchain
+        compile_flags = resolve_tu_compile_flags(lang, file_path, args.compile_flags, args.verbose)
+
         # Parse the file
-        document = parser.parse_file(file_path, compile_flags=args.compile_flags or [])
+        # For JSON output, we default to main_file_only=True unless --full is specified
+        main_file_only = not args.full if args.json else False
+        document = parser.parse_file(file_path, compile_flags=compile_flags, verbose=args.verbose, main_file_only=main_file_only)
 
-        # Create printer with options
-        printer = ASTPrinter(
-            show_types=not args.no_types,
-            show_locations=not args.no_locations,
-            show_values=not args.no_values,
-            show_modifiers=not args.no_modifiers,
-            max_depth=args.max_depth
-        )
+        if args.json:
+            # For ClangParser, we can use the specific _cursor_to_dict if we want exactly what was requested,
+            # but document.to_dict() is now compatible and contains the requested info.
+            # To strictly follow Step A, if it's ClangParser, we could potentially re-parse or use a different path.
+            # However, document.to_dict() is cleaner and now has access_specifier.
+            import json
+            output = json.dumps(document.root.to_dict(), indent=2)
+        else:
+            # Create printer with options
+            printer = ASTPrinter(
+                show_types=not args.no_types,
+                show_locations=not args.no_locations,
+                show_values=not args.no_values,
+                show_modifiers=not args.no_modifiers,
+                max_depth=args.max_depth
+            )
 
-        # Print the AST
-        output = printer.print_document(document)
+            # Print the AST
+            output = printer.print_document(document)
 
         # Output to file or stdout
         if args.output:
             with open(args.output, 'w') as f:
                 f.write(output)
-            print(f"\nAST written to: {args.output}")
+            if args.verbose:
+                print(f"\nAST written to: {args.output}")
         else:
             print(output)
 
@@ -607,6 +846,8 @@ def add_tu_parser(subparsers):
     print_ast_parser = tu_subparsers.add_parser('print-ast', help='Print AST for a source file')
     print_ast_parser.add_argument('file', help='Source file to parse and print AST')
     print_ast_parser.add_argument('--output', '-o', help='Output file (default: stdout)')
+    print_ast_parser.add_argument('--json', action='store_true', help='Output AST in JSON format')
+    print_ast_parser.add_argument('--full', action='store_true', help='Include system headers in AST (only for JSON output)')
     print_ast_parser.add_argument('--no-types', action='store_true', help='Hide type information')
     print_ast_parser.add_argument('--no-locations', action='store_true', help='Hide source locations')
     print_ast_parser.add_argument('--no-values', action='store_true', help='Hide constant values')
